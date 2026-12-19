@@ -1,59 +1,51 @@
-import json
 import os
-import urllib.error
-import urllib.parse
-import urllib.request
+import requests
 from datetime import datetime, timezone
 
-STATE_FILE = ".last_signal.json"
+BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
+TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
-PULLBACK_BUY_RSI_MIN = 40.0
-PULLBACK_BUY_RSI_MAX = 50.0
-PULLBACK_SELL_RSI_MIN = 50.0
-PULLBACK_SELL_RSI_MAX = 60.0
-
-
-def _http_get_json(url: str, params: dict) -> dict:
-    query = urllib.parse.urlencode(params)
-    full_url = f"{url}?{query}" if query else url
-    req = urllib.request.Request(full_url, headers={"User-Agent": "TradeBuddy/3.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {e.code}: {body[:300]}") from e
+SYMBOL = os.getenv("SYMBOL", "BTCUSDT")
+DISPLAY_PAIR = os.getenv("DISPLAY_PAIR", "BTC/USD")
+INTERVAL = "30m"
+REQUIRE_POC_GATE = os.getenv("REQUIRE_POC_GATE", "true").lower() == "true"
 
 
-def _http_post_json(url: str, payload: dict) -> tuple[int, str]:
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json", "User-Agent": "TradeBuddy/3.0"},
-        method="POST",
+def fetch_klines(symbol: str = SYMBOL, interval: str = INTERVAL, limit: int = 120):
+    resp = requests.get(
+        BINANCE_KLINES_URL,
+        params={"symbol": symbol, "interval": interval, "limit": limit},
+        timeout=15,
     )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", errors="replace")
+    resp.raise_for_status()
+    raw = resp.json()
+    candles = []
+    for k in raw:
+        candles.append({
+            "open_time": int(k[0]),
+            "open": float(k[1]),
+            "high": float(k[2]),
+            "low": float(k[3]),
+            "close": float(k[4]),
+            "volume": float(k[5]),
+            "close_time": int(k[6]),
+        })
+    return candles
 
 
-def ema(values: list[float], period: int) -> list[float]:
-    k = 2.0 / (period + 1.0)
-    out = [values[0]]
+def ema(values, period: int):
+    k = 2 / (period + 1)
+    result = [values[0]]
     for v in values[1:]:
-        out.append(v * k + out[-1] * (1.0 - k))
-    return out
+        result.append(v * k + result[-1] * (1 - k))
+    return result
 
 
-def rsi(values: list[float], period: int = 14) -> float:
-    if len(values) <= period:
-        return 50.0
+def rsi(closes, period: int = 14):
     gains, losses = [], []
-    for i in range(1, len(values)):
-        diff = values[i] - values[i - 1]
+    for i in range(1, len(closes)):
+        diff = closes[i] - closes[i - 1]
         gains.append(max(diff, 0.0))
         losses.append(max(-diff, 0.0))
     avg_gain = sum(gains[:period]) / period
@@ -67,139 +59,156 @@ def rsi(values: list[float], period: int = 14) -> float:
     return 100.0 - (100.0 / (1.0 + rs))
 
 
-def load_state() -> dict:
-    if not os.path.exists(STATE_FILE):
-        return {}
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+def atr(candles, period: int = 14):
+    trs = []
+    for i in range(1, len(candles)):
+        h, l, prev_c = candles[i]["high"], candles[i]["low"], candles[i - 1]["close"]
+        trs.append(max(h - l, abs(h - prev_c), abs(l - prev_c)))
+    return sum(trs[-period:]) / period
 
 
-def save_state(state: dict) -> None:
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
+def compute_poc(candles, bins: int = 40):
+    """Dynamic volume-profile POC (highest-volume price bin over the given candles)."""
+    low_min = min(c["low"] for c in candles)
+    high_max = max(c["high"] for c in candles)
+    if high_max <= low_min:
+        return candles[-1]["close"]
+
+    step = (high_max - low_min) / bins
+    bucket_vol = [0.0] * bins
+
+    for c in candles:
+        c_low, c_high, vol = c["low"], c["high"], c["volume"]
+        start_idx = max(0, min(bins - 1, int((c_low - low_min) / step)))
+        end_idx = max(0, min(bins - 1, int((c_high - low_min) / step)))
+        span = max(1, end_idx - start_idx + 1)
+        share = vol / span
+        for idx in range(start_idx, end_idx + 1):
+            bucket_vol[idx] += share
+
+    poc_idx = max(range(bins), key=lambda i: bucket_vol[i])
+    return low_min + (poc_idx + 0.5) * step
 
 
-def send_telegram(token: str, chat_id: str, text: str) -> None:
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    status, body = _http_post_json(url, {"chat_id": chat_id, "text": text})
-    print(f"[telegram] HTTP {status} -> {body}")
-    if status != 200:
-        raise RuntimeError(f"Telegram send failed: HTTP {status}")
+def detect_reversal_signal(closed_candles):
+    closes = [c["close"] for c in closed_candles]
+    ema9 = ema(closes, 9)
+    ema21 = ema(closes, 21)
+    rsi14 = rsi(closes, 14)
+    atr14 = atr(closed_candles, 14)
 
+    curr = closed_candles[-1]
+    prev = closed_candles[-2]
+    price = curr["close"]
 
-def is_valid_pullback(side: str, bias: str, rsi14: float) -> bool:
-    side = side.upper()
-    bias = bias.upper()
-    if side == "BUY":
-        return bias == "BULLISH" and PULLBACK_BUY_RSI_MIN <= rsi14 <= PULLBACK_BUY_RSI_MAX
-    if side == "SELL":
-        return bias == "BEARISH" and PULLBACK_SELL_RSI_MIN <= rsi14 <= PULLBACK_SELL_RSI_MAX
-    return False
-
-
-def suggest_sl_tp(side: str, close_price: float, ema21_price: float) -> tuple[float, float, float]:
-    side = side.upper()
-    fallback_risk = close_price * 0.015
-
-    if side == "BUY":
-        ema_dist = close_price - ema21_price
-        risk = ema_dist * 1.15 if ema_dist > close_price * 0.004 else fallback_risk
-        sl = close_price - risk
-        tp1 = close_price + risk * 1.5
-        tp2 = close_price + risk * 2.5
-        return round(sl, 2), round(tp1, 2), round(tp2, 2)
-
-    ema_dist = ema21_price - close_price
-    risk = ema_dist * 1.15 if ema_dist > close_price * 0.004 else fallback_risk
-    sl = close_price + risk
-    tp1 = close_price - risk * 1.5
-    tp2 = close_price - risk * 2.5
-    return round(sl, 2), round(tp1, 2), round(tp2, 2)
-
-
-def main() -> None:
-    print("[start] Trade Buddy v3 scan")
-    api_key = os.environ["TWELVEDATA_API_KEY"].strip()
-    tg_token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
-    tg_chat = os.environ["TELEGRAM_CHAT_ID"].strip()
-    send_test_ping = os.environ.get("SEND_TEST_PING", "false").strip().lower() == "true"
-
-    data = _http_get_json(
-        "https://api.twelvedata.com/time_series",
-        {"symbol": "BTC/USD", "interval": "30min", "outputsize": "80", "apikey": api_key},
+    # Rolling 24h (48 x 30m) + Daily UTC session POC (both move dynamically)
+    rolling_poc = compute_poc(closed_candles[-48:], bins=40)
+    today_start_ms = int(
+        datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000
     )
-    values = data.get("values")
-    if not values or len(values) < 25:
-        raise RuntimeError(f"Unexpected Twelve Data response: {str(data)[:300]}")
+    today_candles = [c for c in closed_candles if c["open_time"] >= today_start_ms] or closed_candles[-16:]
+    daily_poc = compute_poc(today_candles, bins=32)
 
-    candles = list(reversed(values))
-    closes = [float(c["close"]) for c in candles]
-    times = [c["datetime"] for c in candles]
+    # Prior trend leg strength over last 6 closed 30m bars
+    move_6 = closes[-1] - closes[-7]
+    strong_uptrend_leg = move_6 > atr14 * 1.8 and ema9[-2] > ema21[-2]
+    strong_downtrend_leg = move_6 < -atr14 * 1.8 and ema9[-2] < ema21[-2]
 
-    ema9_series = ema(closes, 9)
-    ema21_series = ema(closes, 21)
-    close_now = closes[-1]
-    ema9_now, ema21_now = ema9_series[-1], ema21_series[-1]
-    ema9_prev, ema21_prev = ema9_series[-2], ema21_series[-2]
-    rsi14 = round(rsi(closes, 14), 1)
-    spread = round(abs(ema9_now - ema21_now), 2)
-    candle_time = times[-1]
-
-    bias = "BULLISH" if ema9_now > ema21_now else "BEARISH"
-    prev_bias = "BULLISH" if ema9_prev > ema21_prev else "BEARISH"
-
-    print(
-        f"[scan] close={close_now:.2f} ema9={ema9_now:.2f} ema21={ema21_now:.2f} "
-        f"spread={spread:.2f} rsi14={rsi14} bias={bias} time={candle_time}"
+    # Closed reversal candles
+    bearish_reversal = (
+        strong_uptrend_leg
+        and curr["close"] < curr["open"]
+        and curr["close"] < prev["low"]
+        and rsi14 >= 55
+    )
+    bullish_reversal = (
+        strong_downtrend_leg
+        and curr["close"] > curr["open"]
+        and curr["close"] > prev["high"]
+        and rsi14 <= 45
     )
 
-    if send_test_ping:
-        ping_msg = (
-            f"Trade Buddy Test Ping — BTC/USD (30m)\n"
-            f"Price: {close_now:.2f} | Bias: {bias}\n"
-            f"EMA9: {ema9_now:.2f} | EMA21: {ema21_now:.2f} | RSI14: {rsi14}"
-        )
-        send_telegram(tg_token, tg_chat, ping_msg)
+    # POC touch/rejection tolerance (within 0.65 * ATR14 of either rolling or daily POC)
+    poc_tol = atr14 * 0.65
+    dist_rolling = price - rolling_poc
+    dist_daily = price - daily_poc
+    near_poc = (abs(dist_rolling) <= poc_tol) or (abs(dist_daily) <= poc_tol)
 
-    signal = None
-    if ema9_prev <= ema21_prev and ema9_now > ema21_now:
-        signal = ("CROSSOVER", "BUY")
-    elif ema9_prev >= ema21_prev and ema9_now < ema21_now:
-        signal = ("CROSSOVER", "SELL")
-    elif bias != prev_bias:
-        side = "BUY" if bias == "BULLISH" else "SELL"
-        signal = ("REGIME_FLIP", side)
-    elif is_valid_pullback("BUY", bias, rsi14):
-        signal = ("PULLBACK", "BUY")
-    elif is_valid_pullback("SELL", bias, rsi14):
-        signal = ("PULLBACK", "SELL")
+    if bearish_reversal and (near_poc or not REQUIRE_POC_GATE):
+        setup = "REVERSAL + POC" if near_poc else "REVERSAL (OFF-POC)"
+        sl = max(curr["high"], prev["high"]) + atr14 * 0.5
+        risk = max(sl - price, atr14 * 0.5)
+        return {
+            "side": "SELL",
+            "setup": setup,
+            "bias": "BEARISH",
+            "price": price,
+            "ema9": ema9[-1],
+            "ema21": ema21[-1],
+            "rsi14": rsi14,
+            "sl": sl,
+            "tp1": price - risk * 1.5,
+            "tp2": price - risk * 2.5,
+            "daily_poc": daily_poc,
+            "rolling_poc": rolling_poc,
+            "dist_daily": dist_daily,
+            "near_poc": near_poc,
+            "candle_utc": datetime.fromtimestamp(curr["open_time"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        }
 
-    if not signal:
-        print("[signal] no setup")
+    if bullish_reversal and (near_poc or not REQUIRE_POC_GATE):
+        setup = "REVERSAL + POC" if near_poc else "REVERSAL (OFF-POC)"
+        sl = min(curr["low"], prev["low"]) - atr14 * 0.5
+        risk = max(price - sl, atr14 * 0.5)
+        return {
+            "side": "BUY",
+            "setup": setup,
+            "bias": "BULLISH",
+            "price": price,
+            "ema9": ema9[-1],
+            "ema21": ema21[-1],
+            "rsi14": rsi14,
+            "sl": sl,
+            "tp1": price + risk * 1.5,
+            "tp2": price + risk * 2.5,
+            "daily_poc": daily_poc,
+            "rolling_poc": rolling_poc,
+            "dist_daily": dist_daily,
+            "near_poc": near_poc,
+            "candle_utc": datetime.fromtimestamp(curr["open_time"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    return None
+
+
+def send_telegram(text: str):
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    resp = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": text}, timeout=15)
+    resp.raise_for_status()
+
+
+def main():
+    candles = fetch_klines()
+    # Drop the still-forming last candle so signals only fire on closed 30m bars
+    closed_candles = candles[:-1]
+    sig = detect_reversal_signal(closed_candles)
+    if not sig:
+        print("No qualifying 30m reversal + POC setup.")
         return
 
-    sig_type, side = signal
-    key = f"{candle_time}:{sig_type}:{side}"
-    state = load_state()
-    if state.get("key") == key:
-        print(f"[signal] duplicate skipped for {key}")
-        return
-
-    sl, tp1, tp2 = suggest_sl_tp(side, close_now, ema21_now)
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    alert_msg = (
-        f"Trade Buddy {sig_type} — {side} BTC/USD (30m)\n"
-        f"Price: {close_now:.2f} | Bias: {bias}\n"
-        f"EMA9: {ema9_now:.2f} | EMA21: {ema21_now:.2f} | RSI14: {rsi14}\n"
-        f"Est. SL: {sl:.2f} | TP1 (1.5R): {tp1:.2f} | TP2 (2.5R): {tp2:.2f}\n"
-        f"Candle: {candle_time} ({now_utc})\n"
+    poc_tag = "NEAR POC ✅" if sig["near_poc"] else "WATCH ⚠️"
+    msg = (
+        f"Trade Buddy {sig['setup']} — {sig['side']} {DISPLAY_PAIR} (30m)\n"
+        f"Price: {sig['price']:.2f} | Bias: {sig['bias']}\n"
+        f"EMA9: {sig['ema9']:.2f} | EMA21: {sig['ema21']:.2f} | RSI14: {sig['rsi14']:.1f}\n"
+        f"Daily POC: {sig['daily_poc']:.2f} ({sig['dist_daily']:+.2f}) | 24h POC: {sig['rolling_poc']:.2f} | {poc_tag}\n"
+        f"Est. SL: {sig['sl']:.2f} | TP1 (1.5R): {sig['tp1']:.2f} | TP2 (2.5R): {sig['tp2']:.2f}\n"
+        f"Candle: {sig['candle_utc']} ({now_utc})\n"
         f"Verify Exness spread, structure & risk before entry."
     )
-    send_telegram(tg_token, tg_chat, alert_msg)
-    save_state({"key": key, "bias": bias, "updated_utc": now_utc})
+    send_telegram(msg)
+    print("Sent alert:", sig["setup"], sig["side"])
 
 
 if __name__ == "__main__":
