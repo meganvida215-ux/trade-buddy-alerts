@@ -54,9 +54,9 @@ def fetch_klines(symbol: str = SYMBOL, interval: str = INTERVAL, limit: int = 12
 
     candles = []
     for row in values:
-        dt = datetime.strptime(row["datetime"].strip(), "%Y-%m-%d %H:%M:%S").replace(
-            tzinfo=timezone.utc
-        )
+        dt = datetime.strptime(
+            row["datetime"].strip(), "%Y-%m-%d %H:%M:%S"
+        ).replace(tzinfo=timezone.utc)
         open_ms = int(dt.timestamp() * 1000)
         candles.append({
             "open_time": open_ms,
@@ -98,7 +98,9 @@ def rsi(closes, period: int = 14):
 def atr(candles, period: int = 14):
     trs = []
     for i in range(1, len(candles)):
-        h, l, prev_c = candles[i]["high"], candles[i]["low"], candles[i - 1]["close"]
+        h = candles[i]["high"]
+        l = candles[i]["low"]
+        prev_c = candles[i - 1]["close"]
         trs.append(max(h - l, abs(h - prev_c), abs(l - prev_c)))
     return sum(trs[-period:]) / period
 
@@ -148,7 +150,9 @@ def detect_reversal_signal(closed_candles):
         .timestamp()
         * 1000
     )
-    today_candles = [c for c in closed_candles if c["open_time"] >= today_start_ms] or closed_candles[-16:]
+    today_candles = [
+        c for c in closed_candles if c["open_time"] >= today_start_ms
+    ] or closed_candles[-16:]
     daily_poc = compute_poc(today_candles, bins=32)
 
     move_6 = closes[-1] - closes[-7]
@@ -176,5 +180,92 @@ def detect_reversal_signal(closed_candles):
     if bearish_reversal and (near_poc or not REQUIRE_POC_GATE):
         setup = "REVERSAL + POC" if near_poc else "REVERSAL (OFF-POC)"
         sl = max(curr["high"], prev["high"]) + atr14 * 0.5
-        risk =
-        
+        risk = max(sl - price, atr14 * 0.5)
+        return {
+            "side": "SELL",
+            "setup": setup,
+            "bias": "BEARISH",
+            "price": price,
+            "ema9": ema9[-1],
+            "ema21": ema21[-1],
+            "rsi14": rsi14,
+            "sl": sl,
+            "tp1": price - risk * 1.5,
+            "tp2": price - risk * 2.5,
+            "daily_poc": daily_poc,
+            "rolling_poc": rolling_poc,
+            "dist_daily": dist_daily,
+            "near_poc": near_poc,
+            "candle_utc": datetime.fromtimestamp(
+                curr["open_time"] / 1000, tz=timezone.utc
+            ).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    if bullish_reversal and (near_poc or not REQUIRE_POC_GATE):
+        setup = "REVERSAL + POC" if near_poc else "REVERSAL (OFF-POC)"
+        sl = min(curr["low"], prev["low"]) - atr14 * 0.5
+        risk = max(price - sl, atr14 * 0.5)
+        return {
+            "side": "BUY",
+            "setup": setup,
+            "bias": "BULLISH",
+            "price": price,
+            "ema9": ema9[-1],
+            "ema21": ema21[-1],
+            "rsi14": rsi14,
+            "sl": sl,
+            "tp1": price + risk * 1.5,
+            "tp2": price + risk * 2.5,
+            "daily_poc": daily_poc,
+            "rolling_poc": rolling_poc,
+            "dist_daily": dist_daily,
+            "near_poc": near_poc,
+            "candle_utc": datetime.fromtimestamp(
+                curr["open_time"] / 1000, tz=timezone.utc
+            ).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    return None
+
+
+def main():
+    candles = fetch_klines()
+    closed_candles = candles[:-1]
+
+    if SEND_TEST_PING:
+        latest = closed_candles[-1]
+        daily_poc = compute_poc(closed_candles[-16:], bins=32)
+        rolling_poc = compute_poc(closed_candles[-48:], bins=40)
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        send_telegram(
+            f"Trade Buddy TEST PING — {DISPLAY_PAIR} (30m)\n"
+            f"Closed Price: {latest['close']:.2f}\n"
+            f"Daily POC: {daily_poc:.2f} | 24h POC: {rolling_poc:.2f}\n"
+            f"Time: {now_utc}"
+        )
+        print("Sent Telegram test ping.")
+        return
+
+    sig = detect_reversal_signal(closed_candles)
+    if not sig:
+        print("No qualifying 30m reversal + POC setup.")
+        return
+
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    poc_tag = "NEAR POC ✅" if sig["near_poc"] else "WATCH ⚠️"
+    msg = (
+        f"Trade Buddy {sig['setup']} — {sig['side']} {DISPLAY_PAIR} (30m)\n"
+        f"Price: {sig['price']:.2f} | Bias: {sig['bias']}\n"
+        f"EMA9: {sig['ema9']:.2f} | EMA21: {sig['ema21']:.2f} | RSI14: {sig['rsi14']:.1f}\n"
+        f"Daily POC: {sig['daily_poc']:.2f} ({sig['dist_daily']:+.2f}) | 24h POC: {sig['rolling_poc']:.2f} | {poc_tag}\n"
+        f"Est. SL: {sig['sl']:.2f} | TP1 (1.5R): {sig['tp1']:.2f} | TP2 (2.5R): {sig['tp2']:.2f}\n"
+        f"Candle: {sig['candle_utc']} ({now_utc})\n"
+        f"Verify Exness spread, structure & risk before entry."
+    )
+    send_telegram(msg)
+    print("Sent alert:", sig["setup"], sig["side"])
+
+
+if __name__ == "__main__":
+    main()
+    
