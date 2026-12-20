@@ -1,269 +1,309 @@
+import json
 import os
 from datetime import datetime, timezone
-import requests
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
-TWELVE_DATA_URL = "https://api.twelvedata.com/time_series"
+STATE_FILE = Path(os.getenv("SIGNAL_STATE_FILE", "signal_state.json"))
 TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
-TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-SYMBOL = os.getenv("SYMBOL", "BTC/USD")
-DISPLAY_PAIR = os.getenv("DISPLAY_PAIR", "BTC/USD")
-INTERVAL = "30min"
-REQUIRE_POC_GATE = os.getenv("REQUIRE_POC_GATE", "true").lower() == "true"
-SEND_TEST_PING = os.getenv("SEND_TEST_PING", "false").lower() == "true"
+SYMBOL = os.getenv("TRADE_SYMBOL", "BTC/USD").strip()
+INTERVAL = os.getenv("TRADE_INTERVAL", "30min").strip()
+SEND_TEST_PING = os.getenv("SEND_TEST_PING", "false").strip().lower() in {"1", "true", "yes"}
 
-
-def send_telegram(text: str):
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    resp = requests.post(
-        url,
-        json={"chat_id": TELEGRAM_CHAT_ID, "text": text},
-        timeout=15,
-    )
-    resp.raise_for_status()
+STRONG_MOVE_PCT = float(os.getenv("STRONG_MOVE_PCT", "1.8"))
+STRONG_MOVE_COOLDOWN_MIN = int(os.getenv("STRONG_MOVE_COOLDOWN_MIN", "180"))
+POC_PROXIMITY_PCT = float(os.getenv("POC_PROXIMITY_PCT", "0.35"))
 
 
-def fetch_klines(symbol: str = SYMBOL, interval: str = INTERVAL, limit: int = 120):
+def load_state(path: Path = STATE_FILE) -> Dict[str, Any]:
+    if not path.exists():
+        return {
+            "last_signal_candle": None,
+            "last_move_candle": None,
+            "last_move_sent_at": None,
+        }
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Invalid state format")
+        data.setdefault("last_signal_candle", None)
+        data.setdefault("last_move_candle", None)
+        data.setdefault("last_move_sent_at", None)
+        return data
+    except Exception:
+        return {
+            "last_signal_candle": None,
+            "last_move_candle": None,
+            "last_move_sent_at": None,
+        }
+
+
+def save_state(state: Dict[str, Any], path: Path = STATE_FILE) -> None:
+    path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def fetch_candles(symbol: str, interval: str, outputsize: int = 120) -> List[Dict[str, Any]]:
     if not TWELVE_DATA_API_KEY:
-        raise RuntimeError(
-            "TWELVE_DATA_API_KEY is missing or empty in GitHub Secrets/env."
-        )
+        raise RuntimeError("Missing TWELVE_DATA_API_KEY")
 
-    td_symbol = symbol if "/" in symbol else f"{symbol[:3]}/{symbol[3:]}"
-    resp = requests.get(
-        TWELVE_DATA_URL,
-        params={
-            "symbol": td_symbol,
-            "interval": interval,
-            "outputsize": limit,
-            "timezone": "UTC",
-            "apikey": TWELVE_DATA_API_KEY,
-        },
-        timeout=15,
-    )
-    resp.raise_for_status()
-    payload = resp.json()
+    params = urlencode({
+        "symbol": symbol,
+        "interval": interval,
+        "outputsize": outputsize,
+        "apikey": TWELVE_DATA_API_KEY,
+    })
+    url = f"https://api.twelvedata.com/time_series?{params}"
+    with urlopen(url, timeout=25) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
 
-    if payload.get("status") == "error":
-        raise RuntimeError(f"Twelve Data error: {payload.get('message')}")
+    if payload.get("status") == "error" or "values" not in payload:
+        raise RuntimeError(f"Twelve Data error: {payload.get('message', payload)}")
 
-    values = list(reversed(payload.get("values", [])))
-    if len(values) < 30:
-        raise RuntimeError(f"Not enough Twelve Data candles returned: {len(values)}")
-
-    candles = []
-    for row in values:
-        dt = datetime.strptime(
-            row["datetime"].strip(), "%Y-%m-%d %H:%M:%S"
-        ).replace(tzinfo=timezone.utc)
-        open_ms = int(dt.timestamp() * 1000)
+    candles: List[Dict[str, Any]] = []
+    for row in reversed(payload["values"]):
         candles.append({
-            "open_time": open_ms,
+            "datetime": row["datetime"],
             "open": float(row["open"]),
             "high": float(row["high"]),
             "low": float(row["low"]),
             "close": float(row["close"]),
             "volume": float(row.get("volume") or 0.0),
-            "close_time": open_ms + 30 * 60 * 1000 - 1,
         })
     return candles
 
 
-def ema(values, period: int):
-    k = 2 / (period + 1)
-    result = [values[0]]
-    for v in values[1:]:
-        result.append(v * k + result[-1] * (1 - k))
-    return result
+def ema(values: List[float], period: int) -> List[Optional[float]]:
+    out: List[Optional[float]] = [None] * len(values)
+    if len(values) < period:
+        return out
+    k = 2.0 / (period + 1.0)
+    curr = sum(values[:period]) / period
+    out[period - 1] = curr
+    for i in range(period, len(values)):
+        curr = values[i] * k + curr * (1.0 - k)
+        out[i] = curr
+    return out
 
 
-def rsi(closes, period: int = 14):
-    gains, losses = [], []
-    for i in range(1, len(closes)):
-        diff = closes[i] - closes[i - 1]
+def rsi(values: List[float], period: int = 14) -> Optional[float]:
+    if len(values) <= period:
+        return None
+    gains = []
+    losses = []
+    for i in range(1, len(values)):
+        diff = values[i] - values[i - 1]
         gains.append(max(diff, 0.0))
         losses.append(max(-diff, 0.0))
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-    for i in range(period, len(gains)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+    avg_gain = sum(gains[-period:]) / period
+    avg_loss = sum(losses[-period:]) / period
     if avg_loss == 0:
         return 100.0
     rs = avg_gain / avg_loss
     return 100.0 - (100.0 / (1.0 + rs))
 
 
-def atr(candles, period: int = 14):
+def atr(candles: List[Dict[str, Any]], period: int = 14) -> Optional[float]:
+    if len(candles) <= period:
+        return None
     trs = []
     for i in range(1, len(candles)):
-        h = candles[i]["high"]
-        l = candles[i]["low"]
-        prev_c = candles[i - 1]["close"]
-        trs.append(max(h - l, abs(h - prev_c), abs(l - prev_c)))
+        c = candles[i]
+        prev_close = candles[i - 1]["close"]
+        tr = max(c["high"] - c["low"], abs(c["high"] - prev_close), abs(c["low"] - prev_close))
+        trs.append(tr)
     return sum(trs[-period:]) / period
 
 
-def compute_poc(candles, bins: int = 40):
-    """Dynamic volume-profile POC (with equal-weight fallback if volume is 0)."""
-    low_min = min(c["low"] for c in candles)
-    high_max = max(c["high"] for c in candles)
-    if high_max <= low_min:
+def approx_poc(candles: List[Dict[str, Any]], bins: int = 24) -> Optional[float]:
+    if not candles:
+        return None
+    low = min(c["low"] for c in candles)
+    high = max(c["high"] for c in candles)
+    if high <= low:
         return candles[-1]["close"]
-
-    total_vol = sum(max(c["volume"], 0.0) for c in candles)
-    use_equal_weight = total_vol <= 0.0
-
-    step = (high_max - low_min) / bins
-    bucket_vol = [0.0] * bins
-
+    step = (high - low) / bins
+    weights = [0.0] * bins
     for c in candles:
-        c_low, c_high = c["low"], c["high"]
-        vol = 1.0 if use_equal_weight else max(c["volume"], 0.0)
-        start_idx = max(0, min(bins - 1, int((c_low - low_min) / step)))
-        end_idx = max(0, min(bins - 1, int((c_high - low_min) / step)))
-        span = max(1, end_idx - start_idx + 1)
-        share = vol / span
-        for idx in range(start_idx, end_idx + 1):
-            bucket_vol[idx] += share
-
-    poc_idx = max(range(bins), key=lambda i: bucket_vol[i])
-    return low_min + (poc_idx + 0.5) * step
+        mid = (c["high"] + c["low"]) / 2.0
+        idx = min(bins - 1, max(0, int((mid - low) / step)))
+        weights[idx] += c["volume"] if c["volume"] > 0 else 1.0
+    best_idx = max(range(bins), key=lambda i: weights[i])
+    return low + (best_idx + 0.5) * step
 
 
-def detect_reversal_signal(closed_candles):
-    closes = [c["close"] for c in closed_candles]
-    ema9 = ema(closes, 9)
-    ema21 = ema(closes, 21)
+def check_strong_move(
+    candle: Dict[str, Any],
+    threshold_pct: float = STRONG_MOVE_PCT,
+) -> Tuple[Optional[str], float]:
+    open_px = candle["open"]
+    if open_px <= 0:
+        return None, 0.0
+    move_pct = ((candle["close"] - open_px) / open_px) * 100.0
+    if abs(move_pct) >= threshold_pct:
+        direction = "BULLISH" if move_pct > 0 else "BEARISH"
+        return direction, round(move_pct, 2)
+    return None, round(move_pct, 2)
+
+
+def evaluate_reversal_poc(candles: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if len(candles) < 30:
+        return None
+    closes = [c["close"] for c in candles]
+    ema9_list = ema(closes, 9)
+    ema21_list = ema(closes, 21)
+    ema9 = ema9_list[-1]
+    ema21 = ema21_list[-1]
     rsi14 = rsi(closes, 14)
-    atr14 = atr(closed_candles, 14)
+    atr14 = atr(candles, 14)
+    if ema9 is None or ema21 is None or rsi14 is None or atr14 is None:
+        return None
 
-    curr = closed_candles[-1]
-    prev = closed_candles[-2]
-    price = curr["close"]
+    last = candles[-1]
+    prev = candles[-2]
+    day_tag = last["datetime"][:10]
+    daily_candles = [c for c in candles if c["datetime"].startswith(day_tag)] or candles[-48:]
+    daily_poc = approx_poc(daily_candles)
+    poc_24h = approx_poc(candles[-48:])
+    if daily_poc is None or poc_24h is None:
+        return None
 
-    rolling_poc = compute_poc(closed_candles[-48:], bins=40)
-    today_start_ms = int(
-        datetime.now(timezone.utc)
-        .replace(hour=0, minute=0, second=0, microsecond=0)
-        .timestamp()
-        * 1000
-    )
-    today_candles = [
-        c for c in closed_candles if c["open_time"] >= today_start_ms
-    ] or closed_candles[-16:]
-    daily_poc = compute_poc(today_candles, bins=32)
+    dist_daily_pct = abs(last["close"] - daily_poc) / daily_poc * 100.0
+    near_poc = dist_daily_pct <= POC_PROXIMITY_PCT
 
-    move_6 = closes[-1] - closes[-7]
-    strong_uptrend_leg = move_6 > atr14 * 1.8 and ema9[-2] > ema21[-2]
-    strong_downtrend_leg = move_6 < -atr14 * 1.8 and ema9[-2] < ema21[-2]
-
-    bearish_reversal = (
-        strong_uptrend_leg
-        and curr["close"] < curr["open"]
-        and curr["close"] < prev["low"]
-        and rsi14 >= 55
-    )
     bullish_reversal = (
-        strong_downtrend_leg
-        and curr["close"] > curr["open"]
-        and curr["close"] > prev["high"]
-        and rsi14 <= 45
+        prev["close"] < prev["open"]
+        and last["close"] > last["open"]
+        and last["close"] > prev["high"]
+        and near_poc
+        and rsi14 <= 55
+    )
+    bearish_reversal = (
+        prev["close"] > prev["open"]
+        and last["close"] < last["open"]
+        and last["close"] < prev["low"]
+        and near_poc
+        and rsi14 >= 45
     )
 
-    poc_tol = atr14 * 0.65
-    dist_rolling = price - rolling_poc
-    dist_daily = price - daily_poc
-    near_poc = (abs(dist_rolling) <= poc_tol) or (abs(dist_daily) <= poc_tol)
+    if not bullish_reversal and not bearish_reversal:
+        return None
 
-    if bearish_reversal and (near_poc or not REQUIRE_POC_GATE):
-        setup = "REVERSAL + POC" if near_poc else "REVERSAL (OFF-POC)"
-        sl = max(curr["high"], prev["high"]) + atr14 * 0.5
-        risk = max(sl - price, atr14 * 0.5)
-        return {
-            "side": "SELL",
-            "setup": setup,
-            "bias": "BEARISH",
-            "price": price,
-            "ema9": ema9[-1],
-            "ema21": ema21[-1],
-            "rsi14": rsi14,
-            "sl": sl,
-            "tp1": price - risk * 1.5,
-            "tp2": price - risk * 2.5,
-            "daily_poc": daily_poc,
-            "rolling_poc": rolling_poc,
-            "dist_daily": dist_daily,
-            "near_poc": near_poc,
-            "candle_utc": datetime.fromtimestamp(
-                curr["open_time"] / 1000, tz=timezone.utc
-            ).strftime("%Y-%m-%d %H:%M:%S"),
-        }
+    side = "LONG" if bullish_reversal else "SHORT"
+    bias = "BULLISH" if bullish_reversal else "BEARISH"
+    entry = last["close"]
+    sl = entry - 1.5 * atr14 if bullish_reversal else entry + 1.5 * atr14
+    tp1 = entry + 1.5 * atr14 if bullish_reversal else entry - 1.5 * atr14
+    tp2 = entry + 3.0 * atr14 if bullish_reversal else entry - 3.0 * atr14
 
-    if bullish_reversal and (near_poc or not REQUIRE_POC_GATE):
-        setup = "REVERSAL + POC" if near_poc else "REVERSAL (OFF-POC)"
-        sl = min(curr["low"], prev["low"]) - atr14 * 0.5
-        risk = max(price - sl, atr14 * 0.5)
-        return {
-            "side": "BUY",
-            "setup": setup,
-            "bias": "BULLISH",
-            "price": price,
-            "ema9": ema9[-1],
-            "ema21": ema21[-1],
-            "rsi14": rsi14,
-            "sl": sl,
-            "tp1": price + risk * 1.5,
-            "tp2": price + risk * 2.5,
-            "daily_poc": daily_poc,
-            "rolling_poc": rolling_poc,
-            "dist_daily": dist_daily,
-            "near_poc": near_poc,
-            "candle_utc": datetime.fromtimestamp(
-                curr["open_time"] / 1000, tz=timezone.utc
-            ).strftime("%Y-%m-%d %H:%M:%S"),
-        }
-
-    return None
+    return {
+        "candle": last["datetime"],
+        "side": side,
+        "bias": bias,
+        "entry": entry,
+        "sl": sl,
+        "tp1": tp1,
+        "tp2": tp2,
+        "ema9": ema9,
+        "ema21": ema21,
+        "rsi14": rsi14,
+        "daily_poc": daily_poc,
+        "poc_24h": poc_24h,
+    }
 
 
-def main():
-    candles = fetch_klines()
-    closed_candles = candles[:-1]
+def send_telegram(text: str) -> None:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("Telegram env vars not set; skipping send.")
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = json.dumps({
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": text,
+    }).encode("utf-8")
+    req = urlopen(
+        url,
+        data=payload,
+        timeout=20,
+    )
+    req.read()
+
+
+def parse_iso_utc(ts: Optional[str]) -> Optional[datetime]:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def main() -> None:
+    now_utc = datetime.now(timezone.utc)
+    state = load_state()
 
     if SEND_TEST_PING:
-        latest = closed_candles[-1]
-        daily_poc = compute_poc(closed_candles[-16:], bins=32)
-        rolling_poc = compute_poc(closed_candles[-48:], bins=40)
-        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         send_telegram(
-            f"Trade Buddy TEST PING — {DISPLAY_PAIR} (30m)\n"
-            f"Closed Price: {latest['close']:.2f}\n"
-            f"Daily POC: {daily_poc:.2f} | 24h POC: {rolling_poc:.2f}\n"
-            f"Time: {now_utc}"
+            f"TRADE BUDDY TEST PING\nSymbol: {SYMBOL} ({INTERVAL})\nUTC: {now_utc.strftime('%Y-%m-%d %H:%M')}"
         )
-        print("Sent Telegram test ping.")
+        print("Sent test ping.")
         return
 
-    sig = detect_reversal_signal(closed_candles)
-    if not sig:
-        print("No qualifying 30m reversal + POC setup.")
+    candles = fetch_candles(SYMBOL, INTERVAL, outputsize=120)
+    if len(candles) < 2:
+        print("Not enough candle data.")
         return
 
-    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    poc_tag = "NEAR POC ✅" if sig["near_poc"] else "WATCH ⚠️"
-    msg = (
-        f"Trade Buddy {sig['setup']} — {sig['side']} {DISPLAY_PAIR} (30m)\n"
-        f"Price: {sig['price']:.2f} | Bias: {sig['bias']}\n"
-        f"EMA9: {sig['ema9']:.2f} | EMA21: {sig['ema21']:.2f} | RSI14: {sig['rsi14']:.1f}\n"
-        f"Daily POC: {sig['daily_poc']:.2f} ({sig['dist_daily']:+.2f}) | 24h POC: {sig['rolling_poc']:.2f} | {poc_tag}\n"
-        f"Est. SL: {sig['sl']:.2f} | TP1 (1.5R): {sig['tp1']:.2f} | TP2 (2.5R): {sig['tp2']:.2f}\n"
-        f"Candle: {sig['candle_utc']} ({now_utc})\n"
-        f"Verify Exness spread, structure & risk before entry."
+    # Use last completed candle if the latest is still forming; adjust if your feed only returns closed bars.
+    closed_candle = candles[-2]
+    candle_id = closed_candle["datetime"]
+
+    # 1. Main REVERSAL + POC signal (deduped by last_signal_candle)
+    signal = evaluate_reversal_poc(candles[:-1])
+    if signal and state.get("last_signal_candle") != signal["candle"]:
+        msg = (
+            f"TRADE BUDDY — REVERSAL + POC ({signal['side']})\n"
+            f"Pair: {SYMBOL} | TF: {INTERVAL}\n"
+            f"Candle: {signal['candle']} UTC\n"
+            f"Bias: {signal['bias']} | Entry: {signal['entry']:.2f}\n"
+            f"SL: {signal['sl']:.2f} | TP1: {signal['tp1']:.2f} | TP2: {signal['tp2']:.2f}\n"
+            f"EMA9: {signal['ema9']:.2f} | EMA21: {signal['ema21']:.2f} | RSI14: {signal['rsi14']:.1f}\n"
+            f"Daily POC: {signal['daily_poc']:.2f} | 24h POC: {signal['poc_24h']:.2f}"
+        )
+        send_telegram(msg)
+        state["last_signal_candle"] = signal["candle"]
+        print(f"Sent signal for {signal['candle']}")
+    else:
+        print("No new REVERSAL + POC signal.")
+
+    # 2. Secondary STRONG MOVE watch alert (separate dedup key + cooldown)
+    move_dir, move_pct = check_strong_move(closed_candle, STRONG_MOVE_PCT)
+    last_move_dt = parse_iso_utc(state.get("last_move_sent_at"))
+    cooldown_ok = (
+        last_move_dt is None
+        or (now_utc - last_move_dt).total_seconds() >= STRONG_MOVE_COOLDOWN_MIN * 60
     )
-    send_telegram(msg)
-    print("Sent alert:", sig["setup"], sig["side"])
+
+    if move_dir and state.get("last_move_candle") != candle_id and cooldown_ok:
+        msg = (
+            f"TRADE BUDDY WATCH — STRONG {move_dir} MOVE (NOT AN ENTRY)\n"
+            f"Pair: {SYMBOL} | TF: {INTERVAL}\n"
+            f"Candle: {candle_id} UTC\n"
+            f"Move: {move_pct:+.2f}% (Open {closed_candle['open']:.2f} -> Close {closed_candle['close']:.2f})\n"
+            f"Check chart context before acting."
+        )
+        send_telegram(msg)
+        state["last_move_candle"] = candle_id
+        state["last_move_sent_at"] = now_utc.isoformat()
+        print(f"Sent strong move watch for {candle_id} ({move_pct:+.2f}%).")
+    else:
+        print(f"No strong move watch sent (move={move_pct:+.2f}%, cooldown_ok={cooldown_ok}).")
+
+    save_state(state)
 
 
 if __name__ == "__main__":
