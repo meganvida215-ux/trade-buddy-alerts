@@ -16,7 +16,7 @@ SYMBOL = os.getenv("TRADE_SYMBOL", "BTC/USD").strip()
 INTERVAL = os.getenv("TRADE_INTERVAL", "30min").strip()
 SEND_TEST_PING = os.getenv("SEND_TEST_PING", "false").strip().lower() in {"1", "true", "yes"}
 
-STRONG_MOVE_PCT = float(os.getenv("STRONG_MOVE_PCT", "1.8"))
+STRONG_MOVE_PCT = float(os.getenv("STRONG_MOVE_PCT", "1.2"))
 STRONG_MOVE_COOLDOWN_MIN = int(os.getenv("STRONG_MOVE_COOLDOWN_MIN", "180"))
 POC_PROXIMITY_PCT = float(os.getenv("POC_PROXIMITY_PCT", "0.35"))
 
