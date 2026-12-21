@@ -6,50 +6,73 @@ on:
   workflow_dispatch:
     inputs:
       send_test_ping:
-        description: "Send a Telegram test ping"
+        description: "Send a Telegram test ping instead of scanning"
         required: false
-        default: "true"
+        default: "false"
         type: choice
         options:
-          - "true"
           - "false"
+          - "true"
 
 permissions:
   contents: write
+
+concurrency:
+  group: trade-buddy-scan
+  cancel-in-progress: false
+
+env:
+  TRADE_SYMBOLS: "BTC/USD,EUR/USD,GBP/USD"
+  TRADE_INTERVAL: "30min"
+  SIGNAL_STATE_FILE: "signal_state.json"
+  STRONG_MOVE_PCT: "1.2"
+  STRONG_LEG_PCT: "1.8"
+  FX_STRONG_MOVE_PCT: "0.35"
+  FX_STRONG_LEG_PCT: "0.55"
+  STRONG_LEG_BARS: "3"
+  STRONG_MOVE_COOLDOWN_MIN: "180"
+  STRONG_LEG_COOLDOWN_MIN: "180"
+  POC_PROXIMITY_PCT: "0.35"
+  WATCH_SL_ATR_MOVE: "1.5"
+  WATCH_SL_ATR_LEG: "1.75"
+  WATCH_TP1_ATR: "1.5"
+  WATCH_TP2_ATR: "3.0"
 
 jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Install dependencies
-        run: python -m pip install --upgrade pip && pip install requests
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
 
       - name: Run Trade Buddy scan
         env:
+          TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
           SEND_TEST_PING: ${{ inputs.send_test_ping || 'false' }}
-          SYMBOL: BTC/USD
-          DISPLAY_PAIR: BTC/USD
-          REQUIRE_POC_GATE: "true"
         run: python -u trade_buddy.py
 
       - name: Save signal state
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
+          git add "${SIGNAL_STATE_FILE}"
           if ! git diff --staged --quiet; then
-            git commit -m "Update Trade Buddy signal state"
+            git commit -m "Update Trade Buddy signal state [skip ci]"
+            git pull --rebase --autostash origin HEAD
             git push
           fi
           
