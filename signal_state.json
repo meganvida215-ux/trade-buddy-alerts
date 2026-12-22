@@ -12,14 +12,14 @@
       "last_leg_sent_at": null,
       "last_move_candle": null,
       "last_move_sent_at": null,
-      "last_signal_candle": "2026-12-22 06:30:00"
+      "last_signal_candle": "2026-12-22 11:00:00"
     },
     "GBP/USD": {
       "last_leg_candle": null,
       "last_leg_sent_at": null,
       "last_move_candle": null,
       "last_move_sent_at": null,
-      "last_signal_candle": "2026-12-22 06:30:00"
+      "last_signal_candle": "2026-12-22 11:00:00"
     }
   }
 }
