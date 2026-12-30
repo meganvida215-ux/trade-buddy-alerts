@@ -1,16 +1,5 @@
 {
-  "active_trades": {
-    "GBPUSD": {
-      "side": "BUY",
-      "entry": 1.2713264226913452,
-      "sl": 1.270086590886116,
-      "tp1": 1.2723384499549866,
-      "tp2": 1.2734311819076538,
-      "tp1_hit": false,
-      "shadow": false,
-      "opened_at": "2026-12-30T10:30:04.793584+00:00"
-    }
-  },
+  "active_trades": {},
   "alerted_ranges": {
     "GBPUSD": "GBPUSD:2026-12-30T04:00:00+00:00"
   }
