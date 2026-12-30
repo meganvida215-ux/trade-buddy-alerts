@@ -29,6 +29,14 @@ MAX_SPREAD = {
 SL_BUFFER_MULT = 0.05
 
 
+def get_twelvedata_key() -> str:
+    for name in ("TWELVEDATA_API_KEY", "TWELVEDATA_APIKEY", "TD_API_KEY"):
+        val = os.getenv(name, "").strip()
+        if val:
+            return val
+    return ""
+
+
 def load_state() -> dict[str, Any]:
     if not STATE_PATH.exists():
         return {"trades": {}, "last_alert_candle": {}}
@@ -46,8 +54,8 @@ def save_state(state: dict[str, Any]) -> None:
 
 
 def send_telegram(message: str) -> None:
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    token = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or "").strip()
+    chat_id = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
     if not token or not chat_id:
         print("Telegram credentials missing; skipping send.")
         return
@@ -68,7 +76,7 @@ def parse_ts_utc(dt_str: str) -> float:
 
 
 def fetch_candles(symbol: str, interval: str, limit: int = 240) -> list[dict[str, float]]:
-    api_key = os.getenv("TWELVEDATA_API_KEY", "").strip()
+    api_key = get_twelvedata_key()
     if not api_key:
         raise RuntimeError("missing_TWELVEDATA_API_KEY")
 
