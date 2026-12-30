@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,16 @@ from urllib.request import urlopen
 
 STATE_PATH = Path("state.json")
 SYMBOLS = ["BTCUSD", "XAUUSD", "EURUSD", "GBPUSD"]
+TWELVEDATA_SYMBOLS = {
+    "BTCUSD": "BTC/USD",
+    "XAUUSD": "XAU/USD",
+    "EURUSD": "EUR/USD",
+    "GBPUSD": "GBP/USD",
+}
+INTERVAL_MAP = {
+    "1h": "1h",
+    "15m": "15min",
+}
 SHADOW_SYMBOLS = {"XAUUSD"}
 MAX_SPREAD = {
     "BTCUSD": 35.0,
@@ -46,12 +57,53 @@ def send_telegram(message: str) -> None:
         resp.read()
 
 
+def parse_ts_utc(dt_str: str) -> float:
+    dt_str = dt_str.strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(dt_str, fmt).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+    return datetime.fromisoformat(dt_str.replace("Z", "+00:00")).timestamp()
+
+
 def fetch_candles(symbol: str, interval: str, limit: int = 240) -> list[dict[str, float]]:
-    """
-    Replace this stub with your actual market-data fetcher (or keep your existing
-    provider call and normalize rows to {'ts': int, 'open': float, 'high': float, 'low': float, 'close': float}).
-    """
-    raise NotImplementedError("Wire fetch_candles() to your existing data source.")
+    api_key = os.getenv("TWELVEDATA_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("missing_TWELVEDATA_API_KEY")
+
+    td_symbol = TWELVEDATA_SYMBOLS.get(symbol, symbol)
+    td_interval = INTERVAL_MAP.get(interval, interval)
+    params = urlencode({
+        "symbol": td_symbol,
+        "interval": td_interval,
+        "outputsize": min(limit, 5000),
+        "timezone": "UTC",
+        "apikey": api_key,
+    })
+    url = f"https://api.twelvedata.com/time_series?{params}"
+    with urlopen(url, timeout=25) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+
+    if payload.get("status") == "error":
+        raise RuntimeError(f"twelvedata:{payload.get('code', '')}:{payload.get('message', 'error')}")
+
+    values = payload.get("values") or []
+    if not isinstance(values, list) or not values:
+        raise RuntimeError("empty_twelvedata_values")
+
+    candles: list[dict[str, float]] = []
+    for row in reversed(values):
+        candles.append({
+            "ts": parse_ts_utc(str(row["datetime"])),
+            "open": float(row["open"]),
+            "high": float(row["high"]),
+            "low": float(row["low"]),
+            "close": float(row["close"]),
+        })
+    candles.sort(key=lambda x: x["ts"])
+    time.sleep(1.2)
+    return candles
 
 
 def build_h4_from_1h(candles_1h: list[dict[str, float]]) -> list[dict[str, float]]:
@@ -102,7 +154,6 @@ def passes_crt_filters(
     if rng <= 0:
         return False
 
-    # Reject signals right after an oversized opposite H4 impulse candle
     prev_h4 = h4_candles[-2]
     h4_body = abs(prev_h4["close"] - prev_h4["open"])
     bodies = [abs(c["close"] - c["open"]) for c in h4_candles[-21:-1]]
@@ -113,7 +164,6 @@ def passes_crt_filters(
         if side == "SELL" and prev_h4["close"] > prev_h4["open"]:
             return False
 
-    # Require a closed M15 candle back inside + mini structure shift
     last_15 = m15_candles[-1]
     prev_highs = max(c["high"] for c in m15_candles[-4:-1])
     prev_lows = min(c["low"] for c in m15_candles[-4:-1])
@@ -135,14 +185,12 @@ def evaluate_symbol(symbol: str, state: dict[str, Any]) -> str:
     if len(h4_candles) < 3 or len(candles_15m) < 6:
         return f"{symbol}: short_data"
 
-    # Manage active trade lifecycle first (single position: SL -> BE at TP1)
     active = state["trades"].get(symbol)
     price = candles_15m[-1]["close"]
     if active:
         side = active["side"]
         tp1 = active["tp1"]
         tp2 = active["tp2"]
-        sl = active["sl"]
         prefix = "[SHADOW] " if symbol in SHADOW_SYMBOLS else ""
 
         if not active.get("tp1_hit"):
@@ -168,7 +216,6 @@ def evaluate_symbol(symbol: str, state: dict[str, Any]) -> str:
 
         return f"{symbol}: ok (15m={len(candles_15m)})"
 
-    # Look for a fresh CRT setup on the prior completed H4 box
     box = h4_candles[-2]
     box_id = int(box["ts"])
     if state["last_alert_candle"].get(symbol) == box_id:
@@ -178,7 +225,7 @@ def evaluate_symbol(symbol: str, state: dict[str, Any]) -> str:
     range_high = box["high"]
     tp1 = (range_high + range_low) / 2.0
     buffer_amt = (range_high - range_low) * SL_BUFFER_MULT
-    spread = abs(candles_15m[-1]["high"] - candles_15m[-1]["low"]) * 0.05  # Replace with live broker spread if available
+    spread = abs(candles_15m[-1]["high"] - candles_15m[-1]["low"]) * 0.05
 
     side: str | None = None
     if candles_15m[-2]["low"] < range_low and candles_15m[-1]["close"] > range_low:
@@ -234,8 +281,6 @@ def main() -> None:
     for sym in SYMBOLS:
         try:
             summary.append(evaluate_symbol(sym, state))
-        except NotImplementedError:
-            summary.append(f"{sym}: stub_fetcher")
         except Exception as exc:
             summary.append(f"{sym}: err({exc})")
     save_state(state)
