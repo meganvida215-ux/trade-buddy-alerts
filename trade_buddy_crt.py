@@ -1,265 +1,245 @@
-import os
 import json
-import requests
-import pandas as pd
-import yfinance as yf
+import os
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-STATE_FILE = "state.json"
-
-# Multi-pair watchlist
-# NOTE: Gold (GC=F) starts with shadow=True so it labels alerts [SHADOW] for testing.
-PAIRS = [
-    {"symbol": "BTC-USD",  "label": "BTCUSD",  "shadow": False, "min_sweep_pct": 0.0005, "buffer_pct": 0.0008, "decimals": 2},
-    {"symbol": "GC=F",     "label": "XAUUSD",  "shadow": True,  "min_sweep_pct": 0.0003, "buffer_pct": 0.0006, "decimals": 2},
-    {"symbol": "EURUSD=X", "label": "EURUSD",  "shadow": False, "min_sweep_pct": 0.0001, "buffer_pct": 0.0002, "decimals": 5},
-    {"symbol": "GBPUSD=X", "label": "GBPUSD",  "shadow": False, "min_sweep_pct": 0.0001, "buffer_pct": 0.0002, "decimals": 5},
-]
-
-
-def load_state():
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r") as f:
-            return json.load(f)
-    return {"active_trades": {}, "alerted_ranges": {}}
+STATE_PATH = Path("state.json")
+SYMBOLS = ["BTCUSD", "XAUUSD", "EURUSD", "GBPUSD"]
+SHADOW_SYMBOLS = {"XAUUSD"}
+MAX_SPREAD = {
+    "BTCUSD": 35.0,
+    "XAUUSD": 1.2,
+    "EURUSD": 0.0005,
+    "GBPUSD": 0.0006,
+}
+SL_BUFFER_MULT = 0.05
 
 
-def save_state(state):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f, indent=2)
+def load_state() -> dict[str, Any]:
+    if not STATE_PATH.exists():
+        return {"trades": {}, "last_alert_candle": {}}
+    try:
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        data.setdefault("trades", {})
+        data.setdefault("last_alert_candle", {})
+        return data
+    except Exception:
+        return {"trades": {}, "last_alert_candle": {}}
 
 
-def send_telegram(message: str):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Missing Telegram credentials. Message would be:\n" + message)
+def save_state(state: dict[str, Any]) -> None:
+    STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def send_telegram(message: str) -> None:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        print("Telegram credentials missing; skipping send.")
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    resp = requests.post(url, json=payload, timeout=15)
-    resp.raise_for_status()
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = urlencode({"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}).encode("utf-8")
+    with urlopen(url, data=payload, timeout=20) as resp:
+        resp.read()
 
 
-def send_manual_heartbeat(results: list[str]):
-    """Sends a one-time test ping ONLY when manually triggered via Run workflow."""
-    if os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch":
-        return
-
-    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    summary = "\n".join(results) if results else "Scan completed"
-    msg = (
-        f"💓 <b>Trade Buddy Heartbeat</b>\n"
-        f"Time: <code>{now_utc}</code>\n"
-        f"{summary}"
-    )
-    send_telegram(msg)
+def fetch_candles(symbol: str, interval: str, limit: int = 240) -> list[dict[str, float]]:
+    """
+    Replace this stub with your actual market-data fetcher (or keep your existing
+    provider call and normalize rows to {'ts': int, 'open': float, 'high': float, 'low': float, 'close': float}).
+    """
+    raise NotImplementedError("Wire fetch_candles() to your existing data source.")
 
 
-def fetch_ohlc(symbol: str, interval: str, period: str) -> pd.DataFrame:
-    df = yf.download(symbol, interval=interval, period=period, progress=False, auto_adjust=False)
-    if df.empty:
-        return df
-    # Flatten MultiIndex columns if yfinance returns them
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    return df.dropna()
+def build_h4_from_1h(candles_1h: list[dict[str, float]]) -> list[dict[str, float]]:
+    buckets: dict[int, list[dict[str, float]]] = {}
+    for c in candles_1h:
+        ts = int(c["ts"])
+        bucket_ts = ts - (ts % (4 * 3600))
+        buckets.setdefault(bucket_ts, []).append(c)
+    out: list[dict[str, float]] = []
+    for bucket_ts in sorted(buckets.keys()):
+        rows = sorted(buckets[bucket_ts], key=lambda x: x["ts"])
+        if len(rows) < 4:
+            continue
+        out.append({
+            "ts": bucket_ts,
+            "open": rows[0]["open"],
+            "high": max(r["high"] for r in rows),
+            "low": min(r["low"] for r in rows),
+            "close": rows[-1]["close"],
+        })
+    return out
 
 
-def build_4h_range(df_1h: pd.DataFrame):
-    """Resamples 1h data into 4h candles and returns the previous COMPLETED 4h candle."""
-    df_4h = df_1h.resample("4h").agg({
-        "Open": "first",
-        "High": "max",
-        "Low": "min",
-        "Close": "last",
-    }).dropna()
-
-    if len(df_4h) < 3:
-        return None
-    # Use -2 because -1 is the currently forming 4h candle
-    prev = df_4h.iloc[-2]
-    range_id = prev.name.isoformat()
-    crt_high = float(prev["High"])
-    crt_low = float(prev["Low"])
-    mid_50 = (crt_high + crt_low) / 2.0
-    return range_id, crt_high, crt_low, mid_50
+def median(values: list[float]) -> float:
+    s = sorted(values)
+    n = len(s)
+    if n == 0:
+        return 0.0
+    mid = n // 2
+    return s[mid] if n % 2 == 1 else (s[mid - 1] + s[mid]) / 2.0
 
 
-def manage_active_trade(pair, df_15m, state):
-    """Sends TRADE management alerts (TP1, TP2, SL) for an open setup."""
-    label = pair["label"]
-    dec = pair["decimals"]
-    active = state["active_trades"].get(label)
-    if not active:
-        return
+def passes_crt_filters(
+    side: str,
+    h4_candles: list[dict[str, float]],
+    m15_candles: list[dict[str, float]],
+    range_low: float,
+    range_high: float,
+    spread: float,
+    symbol: str,
+) -> bool:
+    if len(h4_candles) < 22 or len(m15_candles) < 6:
+        return False
+    if spread > MAX_SPREAD.get(symbol, float("inf")):
+        return False
 
-    latest = df_15m.iloc[-1]
-    high = float(latest["High"])
-    low = float(latest["Low"])
-    side = active["side"]
-    sl = active["sl"]
-    tp1 = active["tp1"]
-    tp2 = active["tp2"]
-    tag = "[SHADOW] " if active.get("shadow") else ""
+    rng = range_high - range_low
+    if rng <= 0:
+        return False
+
+    # Reject signals right after an oversized opposite H4 impulse candle
+    prev_h4 = h4_candles[-2]
+    h4_body = abs(prev_h4["close"] - prev_h4["open"])
+    bodies = [abs(c["close"] - c["open"]) for c in h4_candles[-21:-1]]
+    med_body = median(bodies)
+    if med_body > 0 and h4_body > 2.2 * med_body:
+        if side == "BUY" and prev_h4["close"] < prev_h4["open"]:
+            return False
+        if side == "SELL" and prev_h4["close"] > prev_h4["open"]:
+            return False
+
+    # Require a closed M15 candle back inside + mini structure shift
+    last_15 = m15_candles[-1]
+    prev_highs = max(c["high"] for c in m15_candles[-4:-1])
+    prev_lows = min(c["low"] for c in m15_candles[-4:-1])
 
     if side == "BUY":
-        if low <= sl:
-            send_telegram(f"🛑 <b>{tag}TRADE CLOSED (SL)</b> | {label} BUY\nPrice hit SL: <code>{sl:.{dec}f}</code>")
-            del state["active_trades"][label]
-        elif high >= tp2:
-            send_telegram(f"🎯 <b>{tag}TRADE CLOSED (TP2)</b> | {label} BUY\nFull CRT High target hit: <code>{tp2:.{dec}f}</code>")
-            del state["active_trades"][label]
-        elif not active.get("tp1_hit") and high >= tp1:
-            active["tp1_hit"] = True
-            active["sl"] = active["entry"]  # Trail SL to breakeven
-            send_telegram(
-                f"📌 <b>{tag}TRADE UPDATE (TP1)</b> | {label} BUY\n"
-                f"50% midpoint hit: <code>{tp1:.{dec}f}</code>\n"
-                f"Action: Take partial profit &amp; move SL to BE (<code>{active['entry']:.{dec}f}</code>)"
-            )
+        swept_and_returned = m15_candles[-2]["low"] < range_low and last_15["close"] > range_low
+        shifted = last_15["close"] > last_15["open"] and last_15["close"] > prev_highs
+        return swept_and_returned and shifted
 
-    elif side == "SELL":
-        if high >= sl:
-            send_telegram(f"🛑 <b>{tag}TRADE CLOSED (SL)</b> | {label} SELL\nPrice hit SL: <code>{sl:.{dec}f}</code>")
-            del state["active_trades"][label]
-        elif low <= tp2:
-            send_telegram(f"🎯 <b>{tag}TRADE CLOSED (TP2)</b> | {label} SELL\nFull CRT Low target hit: <code>{tp2:.{dec}f}</code>")
-            del state["active_trades"][label]
-        elif not active.get("tp1_hit") and low <= tp1:
-            active["tp1_hit"] = True
-            active["sl"] = active["entry"]  # Trail SL to breakeven
-            send_telegram(
-                f"📌 <b>{tag}TRADE UPDATE (TP1)</b> | {label} SELL\n"
-                f"50% midpoint hit: <code>{tp1:.{dec}f}</code>\n"
-                f"Action: Take partial profit &amp; move SL to BE (<code>{active['entry']:.{dec}f}</code>)"
-            )
+    swept_and_returned = m15_candles[-2]["high"] > range_high and last_15["close"] < range_high
+    shifted = last_15["close"] < last_15["open"] and last_15["close"] < prev_lows
+    return swept_and_returned and shifted
 
 
-def check_crt_signal(pair, df_1h, df_15m, state):
-    label = pair["label"]
-    dec = pair["decimals"]
-    if label in state["active_trades"]:
-        return  # Already managing an active trade on this pair
+def evaluate_symbol(symbol: str, state: dict[str, Any]) -> str:
+    candles_1h = fetch_candles(symbol, "1h", limit=260)
+    candles_15m = fetch_candles(symbol, "15m", limit=450)
+    h4_candles = build_h4_from_1h(candles_1h)
+    if len(h4_candles) < 3 or len(candles_15m) < 6:
+        return f"{symbol}: short_data"
 
-    crt = build_4h_range(df_1h)
-    if not crt:
-        return
+    # Manage active trade lifecycle first (single position: SL -> BE at TP1)
+    active = state["trades"].get(symbol)
+    price = candles_15m[-1]["close"]
+    if active:
+        side = active["side"]
+        tp1 = active["tp1"]
+        tp2 = active["tp2"]
+        sl = active["sl"]
+        prefix = "[SHADOW] " if symbol in SHADOW_SYMBOLS else ""
 
-    range_id, crt_high, crt_low, mid_50 = crt
-    alert_key = f"{label}:{range_id}"
-    if state["alerted_ranges"].get(label) == alert_key:
-        return  # Cooldown: already alerted this exact 4H range
+        if not active.get("tp1_hit"):
+            hit_tp1 = (side == "BUY" and price >= tp1) or (side == "SELL" and price <= tp1)
+            if hit_tp1:
+                active["tp1_hit"] = True
+                active["sl"] = active["entry"]
+                send_telegram(
+                    f"📌 *TRADE UPDATE (TP1)* | {prefix}{symbol} {side}\n"
+                    f"50% midpoint hit: `{tp1}`\n"
+                    f"Action: Edit SL to breakeven (`{active['entry']}`)"
+                )
 
-    if len(df_15m) < 4:
-        return
+        hit_tp2 = (side == "BUY" and price >= tp2) or (side == "SELL" and price <= tp2)
+        hit_sl = (side == "BUY" and price <= active["sl"]) or (side == "SELL" and price >= active["sl"])
+        if hit_tp2:
+            send_telegram(f"🎯 *TRADE CLOSED (TP2)* | {prefix}{symbol} {side}\nTarget hit: `{tp2}`")
+            del state["trades"][symbol]
+        elif hit_sl:
+            tag = "BE" if active.get("tp1_hit") else "SL"
+            send_telegram(f"🛑 *TRADE CLOSED ({tag})* | {prefix}{symbol} {side}\nPrice hit: `{active['sl']}`")
+            del state["trades"][symbol]
 
-    # Use last completed 15m candle (-2) so we NEVER fire on a live wick
-    c_prev = df_15m.iloc[-3]
-    c_curr = df_15m.iloc[-2]
-    c_high = float(c_curr["High"])
-    c_low = float(c_curr["Low"])
-    c_close = float(c_curr["Close"])
-    p_high = float(c_prev["High"])
-    p_low = float(c_prev["Low"])
+        return f"{symbol}: ok (15m={len(candles_15m)})"
 
-    min_sweep = crt_high * pair["min_sweep_pct"]
-    buf = crt_high * pair["buffer_pct"]
-    tag = "[SHADOW] " if pair["shadow"] else ""
+    # Look for a fresh CRT setup on the prior completed H4 box
+    box = h4_candles[-2]
+    box_id = int(box["ts"])
+    if state["last_alert_candle"].get(symbol) == box_id:
+        return f"{symbol}: ok (15m={len(candles_15m)})"
 
-    # CRT BUY: Swept below CRT Low + CLOSED back inside + broke prior 15m high (mini MSS)
-    swept_low = c_low < (crt_low - min_sweep)
-    closed_inside_bull = c_close > crt_low and c_close < mid_50
-    bull_shift = c_close > p_high
+    range_low = box["low"]
+    range_high = box["high"]
+    tp1 = (range_high + range_low) / 2.0
+    buffer_amt = (range_high - range_low) * SL_BUFFER_MULT
+    spread = abs(candles_15m[-1]["high"] - candles_15m[-1]["low"]) * 0.05  # Replace with live broker spread if available
 
-    if swept_low and closed_inside_bull and bull_shift:
-        sl = c_low - buf
-        entry = c_close
-        msg = (
-            f"🟢 <b>{tag}CRT BUY</b> | {label}\n"
-            f"Entry: <code>{entry:.{dec}f}</code>\n"
-            f"SL: <code>{sl:.{dec}f}</code>\n"
-            f"TP1 (50%): <code>{mid_50:.{dec}f}</code>\n"
-            f"TP2 (CRT High): <code>{crt_high:.{dec}f}</code>\n"
-            f"Range Low swept: <code>{crt_low:.{dec}f}</code>"
-        )
-        send_telegram(msg)
-        state["alerted_ranges"][label] = alert_key
-        state["active_trades"][label] = {
-            "side": "BUY",
+    side: str | None = None
+    if candles_15m[-2]["low"] < range_low and candles_15m[-1]["close"] > range_low:
+        side = "BUY"
+    elif candles_15m[-2]["high"] > range_high and candles_15m[-1]["close"] < range_high:
+        side = "SELL"
+
+    if side and passes_crt_filters(side, h4_candles, candles_15m, range_low, range_high, spread, symbol):
+        entry = candles_15m[-1]["close"]
+        if side == "BUY":
+            sl = min(range_low, candles_15m[-2]["low"]) - buffer_amt
+            tp2 = range_high
+            swept = candles_15m[-2]["low"]
+            emoji = "🟢"
+        else:
+            sl = max(range_high, candles_15m[-2]["high"]) + buffer_amt
+            tp2 = range_low
+            swept = candles_15m[-2]["high"]
+            emoji = "🔴"
+
+        prefix = "[SHADOW] " if symbol in SHADOW_SYMBOLS else ""
+        state["last_alert_candle"][symbol] = box_id
+        state["trades"][symbol] = {
+            "side": side,
             "entry": entry,
             "sl": sl,
-            "tp1": mid_50,
-            "tp2": crt_high,
+            "tp1": tp1,
+            "tp2": tp2,
             "tp1_hit": False,
-            "shadow": pair["shadow"],
-            "opened_at": datetime.now(timezone.utc).isoformat(),
         }
-        return
-
-    # CRT SELL: Swept above CRT High + CLOSED back inside + broke prior 15m low (mini MSS)
-    swept_high = c_high > (crt_high + min_sweep)
-    closed_inside_bear = c_close < crt_high and c_close > mid_50
-    bear_shift = c_close < p_low
-
-    if swept_high and closed_inside_bear and bear_shift:
-        sl = c_high + buf
-        entry = c_close
-        msg = (
-            f"🔴 <b>{tag}CRT SELL</b> | {label}\n"
-            f"Entry: <code>{entry:.{dec}f}</code>\n"
-            f"SL: <code>{sl:.{dec}f}</code>\n"
-            f"TP1 (50%): <code>{mid_50:.{dec}f}</code>\n"
-            f"TP2 (CRT Low): <code>{crt_low:.{dec}f}</code>\n"
-            f"Range High swept: <code>{crt_high:.{dec}f}</code>"
+        send_telegram(
+            f"{emoji} *{prefix}CRT {side}* | {symbol}\n"
+            f"Entry: `{entry}`\n"
+            f"SL: `{sl:.5f}`\n"
+            f"TP1 (50%): `{tp1:.5f}`\n"
+            f"TP2 (CRT): `{tp2:.5f}`\n"
+            f"Range swept: `{swept:.5f}`"
         )
-        send_telegram(msg)
-        state["alerted_ranges"][label] = alert_key
-        state["active_trades"][label] = {
-            "side": "SELL",
-            "entry": entry,
-            "sl": sl,
-            "tp1": mid_50,
-            "tp2": crt_low,
-            "tp1_hit": False,
-            "shadow": pair["shadow"],
-            "opened_at": datetime.now(timezone.utc).isoformat(),
-        }
+
+    return f"{symbol}: ok (15m={len(candles_15m)})"
 
 
-def main():
+def send_manual_heartbeat(lines: list[str]) -> None:
+    if os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        return
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    send_telegram("💘 *Trade Buddy Heartbeat*\n" + f"Time: `{now_utc}`\n" + "\n".join(lines))
+
+
+def main() -> None:
     state = load_state()
-    scan_summary = []
-
-    for pair in PAIRS:
-        label = pair["label"]
+    summary: list[str] = []
+    for sym in SYMBOLS:
         try:
-            df_1h = fetch_ohlc(pair["symbol"], interval="1h", period="10d")
-            df_15m = fetch_ohlc(pair["symbol"], interval="15m", period="5d")
-            if df_1h.empty or df_15m.empty:
-                line = f"{label}: NO DATA"
-                print(line)
-                scan_summary.append(line)
-                continue
-
-            manage_active_trade(pair, df_15m, state)
-            check_crt_signal(pair, df_1h, df_15m, state)
-            line = f"{label}: ok (15m={len(df_15m)})"
-            print(line)
-            scan_summary.append(line)
-        except Exception as e:
-            # Errors stay in GitHub Actions logs only — never spammed to your signal chat
-            line = f"{label}: ERR ({e})"
-            print(f"Error processing {label}: {e}")
-            scan_summary.append(line)
-
+            summary.append(evaluate_symbol(sym, state))
+        except NotImplementedError:
+            summary.append(f"{sym}: stub_fetcher")
+        except Exception as exc:
+            summary.append(f"{sym}: err({exc})")
     save_state(state)
-    send_manual_heartbeat(scan_summary)
+    send_manual_heartbeat(summary)
 
 
 if __name__ == "__main__":
