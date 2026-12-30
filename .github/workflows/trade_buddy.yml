@@ -1,78 +1,45 @@
-name: Trade Buddy
+name: Trade Buddy CRT Alerts
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
-  workflow_dispatch:
-    inputs:
-      send_test_ping:
-        description: "Send a Telegram test ping instead of scanning"
-        required: false
-        default: "false"
-        type: choice
-        options:
-          - "false"
-          - "true"
+    # Runs every 15 minutes
+    - cron: '*/15 * * * *'
+  workflow_dispatch: # Lets you tap "Run workflow" manually on your phone
 
 permissions:
-  contents: write
-
-concurrency:
-  group: trade-buddy-scan
-  cancel-in-progress: false
-
-env:
-  TRADE_SYMBOLS: "BTC/USD,EUR/USD,GBP/USD"
-  TRADE_INTERVAL: "30min"
-  SIGNAL_STATE_FILE: "signal_state.json"
-  STRONG_MOVE_PCT: "1.2"
-  STRONG_LEG_PCT: "1.8"
-  FX_STRONG_MOVE_PCT: "0.35"
-  FX_STRONG_LEG_PCT: "0.55"
-  STRONG_LEG_BARS: "3"
-  STRONG_MOVE_COOLDOWN_MIN: "180"
-  STRONG_LEG_COOLDOWN_MIN: "180"
-  POC_PROXIMITY_PCT: "0.35"
-  WATCH_SL_ATR_MOVE: "1.5"
-  WATCH_SL_ATR_LEG: "1.75"
-  WATCH_TP1_ATR: "1.5"
-  WATCH_TP2_ATR: "3.0"
+  contents: write # Needed to save state.json so you don't get duplicate alerts
 
 jobs:
-  scan:
+  scan-crt:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: '3.11'
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then
-            pip install -r requirements.txt
-          fi
+          pip install --upgrade pip
+          pip install yfinance pandas requests
 
-      - name: Run Trade Buddy scan
+      - name: Run CRT Alert Engine
         env:
-          TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SEND_TEST_PING: ${{ inputs.send_test_ping || 'false' }}
-        run: python -u trade_buddy.py
+        run: python trade_buddy_crt.py
 
-      - name: Save signal state
+      - name: Save alert state (prevents duplicate pings)
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "${SIGNAL_STATE_FILE}"
-          if ! git diff --staged --quiet; then
-            git commit -m "Update Trade Buddy signal state [skip ci]"
-            git pull --rebase --autostash origin HEAD
+          if [ -f state.json ]; then
+            git config user.name "trade-buddy-bot"
+            git config user.email "bot@users.noreply.github.com"
+            git add state.json
+            git diff --staged --quiet || git commit -m "Update Trade Buddy CRT state"
             git push
           fi
           
