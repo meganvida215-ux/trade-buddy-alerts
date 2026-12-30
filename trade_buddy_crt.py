@@ -27,6 +27,8 @@ MAX_SPREAD = {
     "GBPUSD": 0.0006,
 }
 SL_BUFFER_MULT = 0.05
+DISPLACEMENT_MULT = 1.6
+MAX_BODY_PIERCE_FRAC = 0.25
 
 
 def get_twelvedata_key() -> str:
@@ -162,6 +164,7 @@ def passes_crt_filters(
     if rng <= 0:
         return False
 
+    # Existing H4 impulse guard against oversized opposite candles
     prev_h4 = h4_candles[-2]
     h4_body = abs(prev_h4["close"] - prev_h4["open"])
     bodies = [abs(c["close"] - c["open"]) for c in h4_candles[-21:-1]]
@@ -172,16 +175,30 @@ def passes_crt_filters(
         if side == "SELL" and prev_h4["close"] > prev_h4["open"]:
             return False
 
+    sweep_15 = m15_candles[-2]
     last_15 = m15_candles[-1]
     prev_highs = max(c["high"] for c in m15_candles[-4:-1])
     prev_lows = min(c["low"] for c in m15_candles[-4:-1])
 
+    # Displacement check on the confirming M15 candle (filters "no follow-through" sweeps)
+    m15_bodies = [abs(c["close"] - c["open"]) for c in m15_candles[-21:-1]]
+    med_15_body = median(m15_bodies)
+    last_15_body = abs(last_15["close"] - last_15["open"])
+    has_displacement = med_15_body > 0 and last_15_body >= DISPLACEMENT_MULT * med_15_body
+    if not has_displacement:
+        return False
+
     if side == "BUY":
-        swept_and_returned = m15_candles[-2]["low"] < range_low and last_15["close"] > range_low
+        # Reject deep body-close breakdowns (IFVG-style invalidation)
+        if sweep_15["close"] < range_low - (MAX_BODY_PIERCE_FRAC * rng):
+            return False
+        swept_and_returned = sweep_15["low"] < range_low and last_15["close"] > range_low
         shifted = last_15["close"] > last_15["open"] and last_15["close"] > prev_highs
         return swept_and_returned and shifted
 
-    swept_and_returned = m15_candles[-2]["high"] > range_high and last_15["close"] < range_high
+    if sweep_15["close"] > range_high + (MAX_BODY_PIERCE_FRAC * rng):
+        return False
+    swept_and_returned = sweep_15["high"] > range_high and last_15["close"] < range_high
     shifted = last_15["close"] < last_15["open"] and last_15["close"] < prev_lows
     return swept_and_returned and shifted
 
