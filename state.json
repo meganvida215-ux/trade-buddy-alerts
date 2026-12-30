@@ -7,10 +7,10 @@
     "BTCUSD": {
       "side": "SELL",
       "entry": 48724.1,
-      "sl": 49124.677500000005,
+      "sl": 48724.1,
       "tp1": 48765.825,
       "tp2": 48536.65,
-      "tp1_hit": false
+      "tp1_hit": true
     }
   },
   "last_alert_candle": {
