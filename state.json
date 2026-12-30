@@ -3,6 +3,17 @@
   "alerted_ranges": {
     "GBPUSD": "GBPUSD:2026-12-30T04:00:00+00:00"
   },
-  "trades": {},
-  "last_alert_candle": {}
+  "trades": {
+    "BTCUSD": {
+      "side": "SELL",
+      "entry": 48724.1,
+      "sl": 49124.677500000005,
+      "tp1": 48765.825,
+      "tp2": 48536.65,
+      "tp1_hit": false
+    }
+  },
+  "last_alert_candle": {
+    "BTCUSD": 1798617600
+  }
 }
