@@ -46,6 +46,21 @@ def send_telegram(message: str):
     resp.raise_for_status()
 
 
+def send_manual_heartbeat(results: list[str]):
+    """Sends a one-time test ping ONLY when manually triggered via Run workflow."""
+    if os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        return
+
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    summary = "\n".join(results) if results else "Scan completed"
+    msg = (
+        f"💓 <b>Trade Buddy Heartbeat</b>\n"
+        f"Time: <code>{now_utc}</code>\n"
+        f"{summary}"
+    )
+    send_telegram(msg)
+
+
 def fetch_ohlc(symbol: str, interval: str, period: str) -> pd.DataFrame:
     df = yf.download(symbol, interval=interval, period=period, progress=False, auto_adjust=False)
     if df.empty:
@@ -219,23 +234,34 @@ def check_crt_signal(pair, df_1h, df_15m, state):
 
 def main():
     state = load_state()
+    scan_summary = []
+
     for pair in PAIRS:
+        label = pair["label"]
         try:
             df_1h = fetch_ohlc(pair["symbol"], interval="1h", period="10d")
             df_15m = fetch_ohlc(pair["symbol"], interval="15m", period="5d")
             if df_1h.empty or df_15m.empty:
-                print(f"No data for {pair['label']}")
+                line = f"{label}: NO DATA"
+                print(line)
+                scan_summary.append(line)
                 continue
 
             manage_active_trade(pair, df_15m, state)
             check_crt_signal(pair, df_1h, df_15m, state)
+            line = f"{label}: ok (15m={len(df_15m)})"
+            print(line)
+            scan_summary.append(line)
         except Exception as e:
             # Errors stay in GitHub Actions logs only — never spammed to your signal chat
-            print(f"Error processing {pair['label']}: {e}")
+            line = f"{label}: ERR ({e})"
+            print(f"Error processing {label}: {e}")
+            scan_summary.append(line)
 
     save_state(state)
+    send_manual_heartbeat(scan_summary)
 
 
 if __name__ == "__main__":
     main()
-    
+    a
