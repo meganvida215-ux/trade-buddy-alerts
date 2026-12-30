@@ -260,6 +260,13 @@ def evaluate_symbol(symbol: str, state: dict[str, Any]) -> str:
 
     if side and passes_crt_filters(side, h4_candles, candles_15m, range_low, range_high, spread, symbol):
         entry = candles_15m[-1]["close"]
+
+        # Guard: skip signals where confirming close is already past TP1 (50% midpoint)
+        if side == "SELL" and tp1 >= entry:
+            return f"{symbol}: ok (15m={len(candles_15m)})"
+        if side == "BUY" and tp1 <= entry:
+            return f"{symbol}: ok (15m={len(candles_15m)})"
+
         if side == "BUY":
             sl = min(range_low, candles_15m[-2]["low"]) - buffer_amt
             tp2 = range_high
