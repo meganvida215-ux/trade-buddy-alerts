@@ -27,7 +27,7 @@ jobs:
           TRADE_BUDDY_STATE_FILE: "state.json"
           SCAN_INTERVAL: "15min"
           REQUIRE_SECONDARY_TREND_ALIGN: "true"
-          SEND_HEARTBEAT: "true"
+          SEND_HEARTBEAT: ${{ github.event_name == 'workflow_dispatch' }}
         run: python trade_buddy_merged.py
 
       - name: Commit updated state.json
