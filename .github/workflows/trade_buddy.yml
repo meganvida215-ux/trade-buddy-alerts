@@ -1,4 +1,4 @@
-name: Trade Buddy CRT Alerts
+name: Trade Buddy Merged Alerts
 
 on:
   schedule:
@@ -13,20 +13,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Run Trade Buddy CRT scanner
+
+      - name: Run Trade Buddy merged scanner
         env:
+          TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
-        run: python trade_buddy_crt.py
+          TRADE_SYMBOLS: "BTC/USD,XAU/USD,EUR/USD,GBP/USD"
+          TRADE_BUDDY_STATE_FILE: "state.json"
+          SCAN_INTERVAL: "15min"
+          REQUIRE_SECONDARY_TREND_ALIGN: "true"
+        run: python trade_buddy_merged.py
+
       - name: Commit updated state.json
         run: |
-          git config user.name "trade-buddy-bot"
-          git config user.email "bot@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add state.json
-          git diff --cached --quiet || git commit -m "Update CRT state [skip ci]"
+          git diff --staged --quiet || git commit -m "Update state.json [skip ci]"
           git push
           
