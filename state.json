@@ -2,6 +2,8 @@
   "cooldown_until": {},
   "crt_trades": {},
   "last_crt_candle": {},
-  "poc": {},
+  "poc": {
+    "XAU/USD": "2027-01-01 08:00:00"
+  },
   "v3": {}
 }
